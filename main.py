@@ -19,7 +19,13 @@ from fastapi import HTTPException
 import os
 from fastapi import FastAPI, UploadFile, File
 from fastapi.responses import StreamingResponse
-from deepgram import DeepgramClient
+from pathlib import Path
+from threading import RLock
+import secrets
+from fastapi.responses import FileResponse
+from fastapi import Request
+from starlette.concurrency import run_in_threadpool
+BASE_DIR = Path(__file__).resolve().parent
 import io
 from fastapi.responses import Response
 
@@ -46,7 +52,7 @@ def load_local_env(env_path=".env"):
         pass
 
 
-load_local_env()
+load_local_env(BASE_DIR / ".env")
 
 
 # ----------------------------------------------------
@@ -72,7 +78,7 @@ CONFIG = {
 # AUTH CONFIGURATION
 # ----------------------------------------------------
 
-SECRET_KEY = "super-secret-key-change-this"
+SECRET_KEY = os.getenv("JWT_SECRET_KEY") or secrets.token_urlsafe(48)
 ALGORITHM = "HS256"
 
 ACCESS_TOKEN_EXPIRE_MINUTES = 15
@@ -304,7 +310,8 @@ class DatabaseManager:
 
 
 # Initialize DB
-db = DatabaseManager(CONFIG["DB_FILE"])
+db = DatabaseManager(BASE_DIR / CONFIG["DB_FILE"])
+appointment_lock = RLock()
 
 def hash_password(password: str):
     return pwd_context.hash(password)
@@ -315,13 +322,13 @@ def verify_password(plain, hashed):
 def create_access_token(data: dict, expires_delta: timedelta):
     to_encode = data.copy()
     expire = datetime.utcnow() + expires_delta
-    to_encode.update({"exp": expire})
+    to_encode.update({"exp": expire, "type": "access", "jti": str(uuid.uuid4())})
     return jwt.encode(to_encode, SECRET_KEY, algorithm=ALGORITHM)
 
 def create_refresh_token(data: dict):
     expire = datetime.utcnow() + timedelta(days=REFRESH_TOKEN_EXPIRE_DAYS)
     to_encode = data.copy()
-    to_encode.update({"exp": expire})
+    to_encode.update({"exp": expire, "type": "refresh", "jti": str(uuid.uuid4())})
     return jwt.encode(to_encode, SECRET_KEY, algorithm=ALGORITHM)
 
 def get_current_user(credentials: HTTPAuthorizationCredentials = Depends(security)):
@@ -331,7 +338,7 @@ def get_current_user(credentials: HTTPAuthorizationCredentials = Depends(securit
     try:
         payload = jwt.decode(token, SECRET_KEY, algorithms=[ALGORITHM])
         username = payload.get("sub")
-        if username is None:
+        if username is None or payload.get("type") != "access":
             raise HTTPException(status_code=401, detail="Invalid token")
     except JWTError:
         raise HTTPException(status_code=401, detail="Invalid token")
@@ -371,14 +378,14 @@ app = FastAPI(title="CureConnect API", version=CONFIG["APP_VERSION"])
 
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
+    allow_origins=["http://127.0.0.1:5500", "http://localhost:5500"],
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
 )
 DEEPGRAM_API_KEY = os.getenv("DEEPGRAM_API_KEY", "").strip()
 
-deepgram = DeepgramClient(api_key=DEEPGRAM_API_KEY)
+
 
 # --- 4. AI MODEL ---
 model = None
@@ -389,9 +396,9 @@ ai_question_state = {}
 
 
 
-if os.path.exists(CONFIG["MODEL_FILE"]):
-    model = joblib.load(CONFIG["MODEL_FILE"])
-    vocab = joblib.load(CONFIG["VOCAB_FILE"])
+if (BASE_DIR / CONFIG["MODEL_FILE"]).exists() and (BASE_DIR / CONFIG["VOCAB_FILE"]).exists():
+    model = joblib.load(BASE_DIR / CONFIG["MODEL_FILE"])
+    vocab = list(joblib.load(BASE_DIR / CONFIG["VOCAB_FILE"]))
     print(f"✅ AI Brain Loaded. Vocabulary Size: {len(vocab)}")
 
 
@@ -673,8 +680,8 @@ def calculate_city_health(city: str):
     if valid_reports == 0:
         return {
             "city": city,
-            "health_score": 100,
-            "status": "Excellent",
+            "health_score": None,
+            "status": "Insufficient community reports",
             "total_reports": 0,
             "top_diseases": [],
             "trend": "stable",
@@ -756,7 +763,7 @@ def extract_news_error_message(response):
 def fetch_world_health_news():
     api_key = os.getenv("GNEWS_API_KEY", "").strip()
 
-    if not api_key:
+    if not api_key or api_key.startswith("your_"):
         return {
             "articles": [],
             "configured": False,
@@ -1291,9 +1298,10 @@ def predict_disease(user_symptoms):
 # END POINTS
 # ----------------------------------------------------
 @app.post("/predict")
-def predict_specialist(input_data: SymptomInput):
+def predict_specialist(input_data: SymptomInput, user: str = Depends(get_current_user)):
 
-    user = input_data.user_id
+    if not input_data.symptoms or not input_data.symptoms[0].strip():
+        raise HTTPException(422, "Enter symptoms")
     text = input_data.symptoms[0].lower().strip()
 
     # -------------------------
@@ -1379,7 +1387,7 @@ def predict_specialist(input_data: SymptomInput):
     # -------------------------
     # MODEL PREDICTION
     # -------------------------
-    if model and vocab and extracted:
+    if model is not None and vocab and extracted:
 
         input_vector = pd.DataFrame(0, index=[0], columns=vocab)
 
@@ -1408,6 +1416,17 @@ def predict_specialist(input_data: SymptomInput):
                 specialist = "General Physician"
                 specialist_key = "general_physician"
                 explanation = "The current symptom match is below the specialist confidence threshold, so starting with a General Physician is the safest next step."
+
+    if model is None:
+        matched = [(len(set(r["symptoms"]) & set(extracted)), r["doctor"]) for r in DISEASE_RULES]
+        best = max((n for n, _ in matched), default=0)
+        choices = {d for n, d in matched if n == best}
+        if best >= 2 and len(choices) == 1:
+            specialist_key = choices.pop()
+            specialist = specialist_key.replace("_", " ").title()
+        explanation = "Rule-based educational guidance only; not a diagnosis. A clinician should assess your symptoms."
+    if set(extracted) & {"chest_pain", "breathlessness"}:
+        return {"specialist": "Emergency care", "specialist_key": "general_physician", "confidence": "Not applicable", "detected_symptoms": extracted, "explanation": "Chest pain or difficulty breathing can be urgent. If severe, sudden or ongoing, seek emergency medical care now; do not rely on this tool."}
 
     # -------------------------
     # FOLLOW UP QUESTION LOGIC
@@ -1504,59 +1523,45 @@ def predict_specialist(input_data: SymptomInput):
     return {
         "specialist": specialist,
         "specialist_key": specialist_key,
-        "confidence": f"{confidence:.0%}",
+        "confidence": f"{confidence:.0%}" if model is not None else "Not available (rules)",
+        "prediction_mode": "model" if model is not None else "rules",
         "detected_symptoms": extracted,
         "explanation": explanation
     }
 
 import requests
 
+def voice_key():
+    if not DEEPGRAM_API_KEY or DEEPGRAM_API_KEY.startswith("your_"):
+        raise HTTPException(503, "Set DEEPGRAM_API_KEY in .env")
+    return {"Authorization": f"Token {DEEPGRAM_API_KEY}"}
+
 @app.post("/voice-to-text")
 async def voice_to_text(file: UploadFile = File(...)):
-
-    audio_bytes = await file.read()
-    if not audio_bytes:
-        return {"text": ""}
-
-    headers = {
-        "Authorization": f"Token {DEEPGRAM_API_KEY}",
-        "Content-Type": "audio/webm"
-    }
-
-    response = requests.post(
-        "https://api.deepgram.com/v1/listen?model=nova-2&punctuate=false&diarize=false&smart_format=false&paragraphs=false&utterances=false&multichannel=false&filler_words=false",
-        headers=headers,
-        data=audio_bytes,
-        timeout=20
-    )
-
-    result = response.json()
-    text = (
-        result.get("results", {})
-        .get("channels", [{}])[0]
-        .get("alternatives", [{}])[0]
-        .get("transcript", "")
-        .strip()
-    )
-
-    return {"text": text}
-
-
+    headers = voice_key()
+    audio = await file.read(10 * 1024 * 1024 + 1)
+    if not audio or len(audio) > 10 * 1024 * 1024:
+        raise HTTPException(400, "Audio must be between 1 byte and 10 MB")
+    headers["Content-Type"] = file.content_type or "audio/webm"
+    try:
+        res = await run_in_threadpool(requests.post, "https://api.deepgram.com/v1/listen", params={"model":"nova-2", "smart_format":"true"}, headers=headers, data=audio, timeout=25)
+        res.raise_for_status()
+        return {"text":res.json()["results"]["channels"][0]["alternatives"][0]["transcript"]}
+    except (requests.RequestException, ValueError, KeyError, IndexError):
+        raise HTTPException(502, "Speech recognition service unavailable")
 
 @app.post("/text-to-voice")
-async def text_to_voice(data: dict):
-
-    text = data.get("text")
-
-    audio_stream = deepgram.speak.v1.audio.generate(
-        text=text,
-        model="aura-asteria-en"
-    )
-
-    audio_bytes = b"".join(audio_stream)
-
-    return Response(content=audio_bytes, media_type="audio/wav")
-
+def text_to_voice(data: dict):
+    headers = voice_key()
+    text = data.get("text", "")
+    if not isinstance(text, str) or not 0 < len(text) <= 2000:
+        raise HTTPException(422, "Text must be 1–2000 characters")
+    try:
+        res = requests.post("https://api.deepgram.com/v1/speak", params={"model":"aura-asteria-en", "encoding":"linear16", "container":"wav"}, headers=headers, json={"text":text}, timeout=25)
+        res.raise_for_status()
+        return Response(content=res.content, media_type="audio/wav")
+    except requests.RequestException:
+        raise HTTPException(502, "Speech synthesis service unavailable")
 
 @app.get("/news/health")
 def get_health_news():
@@ -1606,7 +1611,7 @@ def submit_community_report(
         last_report = user_reports[-1]  # latest
         last_time = datetime.fromisoformat(last_report["timestamp"])
 
-        if (now - last_time).seconds < 30:
+        if (now - last_time).total_seconds() < 30:
             raise HTTPException(
                 status_code=429,
                 detail="Please wait before submitting another report."
@@ -1670,7 +1675,9 @@ def create_group(
 
 
 @app.get("/groups/user/{user_id}")
-def get_user_groups(user_id: str):
+def get_user_groups(user_id: str, current_user: str = Depends(get_current_user)):
+    if user_id != current_user:
+        raise HTTPException(403, "Forbidden")
     return db.get_user_groups(user_id)
 
 
@@ -1702,7 +1709,8 @@ def send_group_message(
     return {"message": "Message sent"}
 
 @app.get("/groups/messages/{group_id}")
-def get_messages(group_id: str):
+def get_messages(group_id: str, current_user: str = Depends(get_current_user)):
+    require_group(group_id, current_user)
     return db.get_group_messages(group_id)
 
 
@@ -1730,18 +1738,22 @@ def request_join(
 
 
 @app.get("/groups/requests/{group_id}")
-def get_requests(group_id: str):
+def get_requests(group_id: str, current_user: str = Depends(get_current_user)):
+    require_group(group_id, current_user, owner=True)
     return db.get_group_requests(group_id)
 
 
 @app.post("/groups/approve")
-def approve(req: ApproveRequest):
+def approve(req: ApproveRequest, current_user: str = Depends(get_current_user)):
+    require_group(req.group_id, current_user, owner=True)
     db.approve_request(req.group_id, req.user_id)
     return {"message": "User approved"}
 
 @app.post("/auth/register")
 def register(req: RegisterRequest):
 
+    if not re.fullmatch(r"[A-Za-z0-9_.-]{3,64}", req.username) or not 8 <= len(req.password) <= 128:
+        raise HTTPException(422, "Use a 3–64 character username and 8–128 character password")
     if req.username in db.data["users"]:
         raise HTTPException(status_code=400, detail="User already exists")
 
@@ -1805,6 +1817,8 @@ def refresh_token(req: RefreshRequest):
     try:
         payload = jwt.decode(refresh_token, SECRET_KEY, algorithms=[ALGORITHM])
         username = payload.get("sub")
+        if payload.get("type") != "refresh":
+            raise JWTError("Wrong token type")
     except JWTError:
         raise HTTPException(status_code=401, detail="Invalid refresh token")
 
@@ -1836,7 +1850,7 @@ async def websocket_endpoint(websocket: WebSocket, group_id: str, token: str):
     try:
         payload = jwt.decode(token, SECRET_KEY, algorithms=[ALGORITHM])
         username = payload.get("sub")
-        if username is None:
+        if username is None or payload.get("type") != "access":
             await websocket.close()
             return
     except JWTError:
@@ -1878,3 +1892,65 @@ async def websocket_endpoint(websocket: WebSocket, group_id: str, token: str):
 if __name__ == "__main__":
     import uvicorn
     uvicorn.run(app, host="0.0.0.0", port=8000)
+
+
+def require_group(group_id, user, owner=False):
+    group = next((g for g in db.data["groups"] if g["id"] == group_id), None)
+    if not group or (group["created_by"] != user if owner else user not in group["members"]):
+        raise HTTPException(403, "Group access denied")
+    return group
+
+class AppointmentRequest(BaseModel):
+    doctor_id: str
+    date: str
+    time: str
+
+@app.post("/appointments", status_code=201)
+def book_appointment(req: AppointmentRequest, user: str = Depends(get_current_user)):
+    doctor = next((d for d in db.get_doctors() if d["id"] == req.doctor_id), None)
+    if not doctor:
+        raise HTTPException(404, "Doctor not found")
+    try:
+        when = datetime.fromisoformat(req.date + "T" + req.time)
+        if when.tzinfo is not None or when.second or when.microsecond or when <= datetime.now() or when.minute not in (0, 30) or not 9 <= when.hour < 17:
+            raise ValueError()
+    except ValueError:
+        raise HTTPException(422, "Choose a future half-hour slot between 09:00 and 16:30 server local time")
+    with appointment_lock:
+        items = db.data.setdefault("appointments", [])
+        if any(a["doctor_id"] == req.doctor_id and a["slot"] == when.isoformat() and a["status"] == "booked" for a in items):
+            raise HTTPException(409, "Slot already booked")
+        item = {"id":str(uuid.uuid4()), "user":user, "doctor_id":req.doctor_id, "doctor_name":doctor["name"], "slot":when.isoformat(), "status":"booked", "demo":True}
+        items.append(item)
+        db._save_db()
+        return item
+
+@app.get("/appointments")
+def list_appointments(user: str = Depends(get_current_user)):
+    return [a for a in db.data.get("appointments", []) if a["user"] == user]
+
+@app.delete("/appointments/{appointment_id}")
+def cancel_appointment(appointment_id: str, user: str = Depends(get_current_user)):
+    with appointment_lock:
+        item = next((a for a in db.data.get("appointments", []) if a["id"] == appointment_id and a["user"] == user), None)
+        if not item:
+            raise HTTPException(404, "Appointment not found")
+        item["status"] = "cancelled"
+        db._save_db()
+        return item
+
+@app.get("/me/history")
+def my_history(user: str = Depends(get_current_user)):
+    return {"history": db.data.get("chat_history", {}).get(user, [])}
+
+@app.get("/healthz")
+def healthz():
+    return {"status":"ok", "prediction_mode":"model" if model is not None else "rules", "voice_configured":bool(DEEPGRAM_API_KEY and not DEEPGRAM_API_KEY.startswith("your_"))}
+
+@app.get("/", include_in_schema=False)
+def frontend():
+    return FileResponse(BASE_DIR / "index.html")
+
+@app.get("/app.js", include_in_schema=False)
+def frontend_js():
+    return FileResponse(BASE_DIR / "app.js", media_type="application/javascript")
